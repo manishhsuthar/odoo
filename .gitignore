@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+
+# Node
+node_modules/
+dist/
+
+# Secrets and local state — never commit
+.env
+.env.*
+!.env.example
+
+# Local databases
+*.sqlite3
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
