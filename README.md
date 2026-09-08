@@ -100,6 +100,95 @@ Kitchen ↓ Food Preparation ↓ Payment ↓ Receipt ↓ Reports
 
 ------------------------------------------------------------------------
 
+# Local Setup
+
+## Requirements
+
+PostgreSQL and Redis must be running. Redis backs the Channels layer
+used by the Kitchen Display System.
+
+## Backend
+
+```bash
+cd backend
+python -m venv venv
+./venv/bin/pip install -r requirements.txt
+
+cp .env.example .env       # then edit it
+```
+
+Configuration is read from `backend/.env` — nothing sensitive is
+committed. At minimum set `DJANGO_SECRET_KEY` and the `POSTGRES_*`
+values. Generate a key with:
+
+```bash
+./venv/bin/python -c "from django.core.management.utils import get_random_secret_key as k; print(k())"
+```
+
+`DJANGO_DEBUG=False` (the default) requires `DJANGO_SECRET_KEY` and
+`DJANGO_ALLOWED_HOSTS` to be set; the server refuses to start without
+them rather than falling back to an insecure default.
+
+Then apply migrations and create the first admin:
+
+```bash
+./venv/bin/python manage.py migrate
+./venv/bin/python manage.py createsuperuser
+```
+
+Run it with Daphne so websockets work (`runserver` serves HTTP only):
+
+```bash
+./venv/bin/daphne -b 0.0.0.0 -p 8000 config.asgi:application
+```
+
+## Frontend
+
+```bash
+cd frontend
+npm install
+cp .env.example .env
+npm run dev
+```
+
+`VITE_API_BASE_URL` must point at the backend; the websocket URL is
+derived from it.
+
+## Tests
+
+The suite runs on in-memory sqlite, so neither Postgres nor Redis is
+needed:
+
+```bash
+cd backend
+./venv/bin/python manage.py test --settings=config.settings_test
+```
+
+------------------------------------------------------------------------
+
+# Roles and Permissions
+
+Authorisation is driven by `User.role`, not Django's `is_staff` flag.
+
+| Area | admin | cashier | kitchen |
+| --- | --- | --- | --- |
+| Menu (products, categories) | read/write | read | read |
+| Coupons and promotions | read/write | read | read |
+| Floors and tables | read/write | read, seat/clear | read |
+| Customers | read/write | read/write | no access |
+| Orders | full | create/edit | no access |
+| Order deletion | yes | no | no |
+| Payments | read/write | read/write | no access |
+| Kitchen display | read/write | read | read/write |
+| Inventory, reservations, reports | full | no access | no access |
+| Employee accounts | full | no access | no access |
+
+Websocket streams are authenticated with the same access token and
+gated by role: `ws/kds/` (kitchen, admin, cashier), `ws/cashier/`
+(cashier, admin) and `ws/admin-alerts/` (admin only).
+
+------------------------------------------------------------------------
+
 # Technology Stack
 
 ## Frontend
