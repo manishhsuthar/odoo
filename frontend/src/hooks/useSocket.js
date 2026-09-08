@@ -10,6 +10,8 @@ const useSocket = (url, onMessage, options = {}) => {
 
   const [status, setStatus] = useState('Disconnected');
   const socketRef = useRef(null);
+  // Holds the current scheduleReconnect, which is defined after connect().
+  const scheduleReconnectRef = useRef(null);
   const onMessageRef = useRef(onMessage);
   const reconnectTimerRef = useRef(null);
   const reconnectCountRef = useRef(0);
@@ -21,7 +23,12 @@ const useSocket = (url, onMessage, options = {}) => {
   }, [onMessage]);
 
   const connect = useCallback(() => {
-    if (!url) return;
+    if (!url) {
+      // No token yet, or signed out: there is nothing to connect to, and the
+      // status must say so rather than sitting on a stale "Connecting".
+      setStatus('Disconnected');
+      return;
+    }
 
     // Prevent duplicate connections if socket is already CONNECTING or OPEN
     if (
@@ -76,12 +83,12 @@ const useSocket = (url, onMessage, options = {}) => {
         }
 
         setStatus('Reconnecting');
-        scheduleReconnect();
+        scheduleReconnectRef.current?.();
       };
     } catch (err) {
       console.error('WebSocket creation failed:', err);
       setStatus('Reconnecting');
-      scheduleReconnect();
+      scheduleReconnectRef.current?.();
     }
   }, [url, maxDelay, initialDelay, backoffFactor]);
 
@@ -112,6 +119,10 @@ const useSocket = (url, onMessage, options = {}) => {
       connect();
     }, totalDelay);
   }, [connect, initialDelay, backoffFactor, maxDelay, maxAttempts]);
+
+  useEffect(() => {
+    scheduleReconnectRef.current = scheduleReconnect;
+  }, [scheduleReconnect]);
 
   useEffect(() => {
     isExplicitCloseRef.current = false;

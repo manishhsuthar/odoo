@@ -154,10 +154,13 @@ const POS = ({ view = 'pos' }) => {
   const [searchOrdersQuery, setSearchOrdersQuery] = useState('');
 
   useEffect(() => {
+    let cancelled = false;
     const loadOrders = async () => {
       try {
         const backendOrders = await getOrders();
-        if (Array.isArray(backendOrders)) {
+        // The 4s poll can resolve after the screen has gone; dropping the
+        // result keeps its closure from being retained.
+        if (!cancelled && Array.isArray(backendOrders)) {
           setOrdersList(backendOrders);
         }
       } catch (e) {
@@ -166,7 +169,10 @@ const POS = ({ view = 'pos' }) => {
     };
     loadOrders();
     const interval = setInterval(loadOrders, 4000);
-    return () => clearInterval(interval);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
   }, []);
 
   // POS Products states and handlers
@@ -464,10 +470,18 @@ const POS = ({ view = 'pos' }) => {
 
   // Keep a live sync hook to pull logs periodically (e.g. from table reservation changes)
   useEffect(() => {
+    // Compare the raw serialized value before parsing. Previously this parsed
+    // and set a brand-new array every 2 seconds, so this whole screen
+    // re-rendered constantly even when nothing had changed.
+    let lastSeen = localStorage.getItem('pos_session_logs');
     const handleSync = () => {
       const storedLogs = localStorage.getItem('pos_session_logs');
-      if (storedLogs) {
+      if (!storedLogs || storedLogs === lastSeen) return;
+      lastSeen = storedLogs;
+      try {
         setLogs(JSON.parse(storedLogs));
+      } catch {
+        /* ignore a partially written value */
       }
     };
     const interval = setInterval(handleSync, 2000);

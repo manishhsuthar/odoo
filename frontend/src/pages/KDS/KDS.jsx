@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   User,
@@ -64,79 +64,107 @@ const KDS = () => {
   // Track updated ticket IDs for temporary highlight animation
   const [updatedTicketIds, setUpdatedTicketIds] = useState({});
 
+  // Mirror of `orders` for use inside long-lived callbacks. The 5s poller is
+  // registered once, so reading `orders` directly there captured the empty
+  // array from first render: change detection never fired and the highlight
+  // animation was dead code.
+  const ordersRef = useRef(orders);
+  useEffect(() => {
+    ordersRef.current = orders;
+  }, [orders]);
+
+  // Highlight timers, cleared on unmount so a pending callback cannot fire
+  // against a torn-down component and keep its closure alive.
+  const highlightTimersRef = useRef(new Set());
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    const timers = highlightTimersRef.current;
+    return () => {
+      isMountedRef.current = false;
+      timers.forEach(clearTimeout);
+      timers.clear();
+    };
+  }, []);
+
   // Fetch orders from db
-  const loadKDSData = async (isSilent = false) => {
+  const loadKDSData = useCallback(async (isSilent = false) => {
     try {
-      if (!isSilent && orders.length === 0) {
+      if (!isSilent && ordersRef.current.length === 0) {
         setLoading(true);
       }
-      const dbOrders = await getOrders().catch(() => []);
+      // Distinguish "no orders" from "the request failed": a failed poll must
+      // not be treated as an empty board, or the prune below would discard the
+      // chef's bump state for every live ticket.
+      const dbOrders = await getOrders().catch(() => null);
+      if (!isMountedRef.current) return;
+      if (dbOrders === null) return;
 
-      let combined = [...dbOrders];
+      const combined = [...dbOrders].sort(
+        (a, b) => new Date(b.dateTime) - new Date(a.dateTime)
+      );
 
-      // Sort by date (newest first) to maintain stable ticket positions
-      combined.sort((a, b) => new Date(b.dateTime) - new Date(a.dateTime));
+      const previous = ordersRef.current;
+      if (previous.length > 0) {
+        const byId = new Map(previous.map((o) => [o.id, o]));
+        const signature = (o) =>
+          `${o.kdsItems || o.items || ''}|${o.status || ''}|${o.amount || ''}`;
 
-      // Detect changed/updated existing tickets for smooth highlight animation
-      if (orders.length > 0) {
-        const changedIds = [];
-        combined.forEach(newOrder => {
-          const oldOrder = orders.find(o => o.id === newOrder.id);
-          if (oldOrder) {
-            const oldContent = (oldOrder.kdsItems || oldOrder.items || '') + '|' + (oldOrder.status || '') + '|' + (oldOrder.amount || '');
-            const newContent = (newOrder.kdsItems || newOrder.items || '') + '|' + (newOrder.status || '') + '|' + (newOrder.amount || '');
-            if (oldContent !== newContent) {
-              changedIds.push(newOrder.id);
-            }
-          }
-        });
+        const changedIds = combined
+          .filter((o) => byId.has(o.id) && signature(byId.get(o.id)) !== signature(o))
+          .map((o) => o.id);
 
         if (changedIds.length > 0) {
-          setUpdatedTicketIds(prev => {
+          setUpdatedTicketIds((prev) => {
             const next = { ...prev };
-            changedIds.forEach(id => {
+            changedIds.forEach((id) => {
               next[id] = true;
             });
             return next;
           });
 
-          // Soft highlight lasts for 900ms then clears
-          setTimeout(() => {
-            setUpdatedTicketIds(prev => {
+          const timer = setTimeout(() => {
+            highlightTimersRef.current.delete(timer);
+            if (!isMountedRef.current) return;
+            setUpdatedTicketIds((prev) => {
               const next = { ...prev };
-              changedIds.forEach(id => {
-                delete next[id];
-              });
+              changedIds.forEach((id) => delete next[id]);
               return next;
             });
           }, 900);
+          highlightTimersRef.current.add(timer);
         }
       }
 
       setOrders(combined);
 
-      // Initialize status for each order if not already in kdsStates
-      setKdsStates(prev => {
-        const next = { ...prev };
-        combined.forEach(order => {
-          if (!next[order.id]) {
-            next[order.id] = {
-              stage: 'To Cook',
-              preparedItems: {}
-            };
-          }
-        });
-        return next;
-      });
+      // Seed ticket state for new orders and drop entries for orders that are
+      // no longer on the board. Without the prune this map -- and the
+      // localStorage blob mirroring it -- grew by every order ever displayed
+      // and was never reclaimed.
+      setKdsStates((prev) => {
+        const liveIds = new Set(combined.map((order) => order.id));
+        const next = {};
+        let changed = false;
 
+        combined.forEach((order) => {
+          next[order.id] = prev[order.id] || { stage: 'To Cook', preparedItems: {} };
+          if (!prev[order.id]) changed = true;
+        });
+        if (!changed) {
+          changed = Object.keys(prev).some((id) => !liveIds.has(Number(id)) && !liveIds.has(id));
+        }
+        return changed ? next : prev;
+      });
     } catch (err) {
-      console.error("Failed to load KDS data", err);
+      console.error('Failed to load KDS data', err);
     } finally {
-      if (!isSilent) {
+      if (!isSilent && isMountedRef.current) {
         setLoading(false);
       }
     }
-  };
+  }, []);
 
   useEffect(() => {
     loadKDSData(false);
@@ -145,17 +173,21 @@ const KDS = () => {
       loadKDSData(true);
     }, 5000);
     return () => clearInterval(interval);
-  }, []);
+  }, [loadKDSData]);
 
   // Connect to KDS Websocket channel. The URL carries the access token, so it
   // is rebuilt whenever the session token changes (login, refresh, logout).
+  // `token` is not read directly here -- buildSocketUrl reads it from the
+  // token store -- but it must stay in the dependency list so the socket URL
+  // (and therefore the connection) is rebuilt on login, refresh and logout.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   const wsUrl = useMemo(() => buildSocketUrl('/ws/kds/'), [token]);
 
   const handleSocketMessage = useCallback((message) => {
     if (message.type === 'ORDER_CREATED' || message.type === 'ORDER_UPDATED' || message.type === 'ITEM_UPDATED') {
       loadKDSData(true);
     }
-  }, []);
+  }, [loadKDSData]);
 
   const { status: socketStatus } = useSocket(wsUrl, handleSocketMessage);
 

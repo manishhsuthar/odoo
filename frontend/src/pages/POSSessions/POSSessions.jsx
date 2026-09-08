@@ -104,15 +104,9 @@ const POSSessions = () => {
 
   // Auto-refresh interval
   useEffect(() => {
-    let interval = null;
-    if (isAutoRefresh) {
-      interval = setInterval(() => {
-        loadLogs();
-      }, 2000);
-    }
-    return () => {
-      if (interval) clearInterval(interval);
-    };
+    if (!isAutoRefresh) return undefined;
+    const interval = setInterval(loadLogs, 2000);
+    return () => clearInterval(interval);
   }, [isAutoRefresh]);
 
   const handleClearLogs = () => {
