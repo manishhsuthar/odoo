@@ -1,8 +1,11 @@
-from rest_framework import generics, permissions, status
-from rest_framework.views import APIView
-from rest_framework.response import Response
-from django.utils import timezone
+from decimal import Decimal, InvalidOperation
 
+from django.db import transaction
+from rest_framework import generics, status
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from accounts.permissions import IsCashierOrAdmin
 from content.models import Category, Product
 from floors.models import Floor, Table
 from orders.models import Order, OrderItem, POSSession
@@ -17,9 +20,20 @@ from .serializers import (
 )
 
 
-class IsCashier(permissions.BasePermission):
-    def has_permission(self, request, view):
-        return request.user.is_authenticated and request.user.role in ["cashier", "admin"]
+# Cash drawer amounts arrive as free-form JSON; reject anything that is not a
+# non-negative number rather than letting it reach the DecimalField and 500.
+def parse_cash_amount(raw, field_name):
+    if raw in (None, ""):
+        return Decimal("0")
+    try:
+        amount = Decimal(str(raw))
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValueError(f"{field_name} must be a number.")
+    if amount < 0:
+        raise ValueError(f"{field_name} cannot be negative.")
+    if amount > Decimal("99999999.99"):
+        raise ValueError(f"{field_name} is out of range.")
+    return amount.quantize(Decimal("0.01"))
 
 
 # --- Menu ---
@@ -27,15 +41,15 @@ class IsCashier(permissions.BasePermission):
 class POSCategoryListView(generics.ListAPIView):
     queryset = Category.objects.filter(is_active=True)
     serializer_class = POSCategorySerializer
-    permission_classes = [IsCashier]
+    permission_classes = [IsCashierOrAdmin]
 
 
 class POSProductListView(generics.ListAPIView):
     serializer_class = POSProductSerializer
-    permission_classes = [IsCashier]
+    permission_classes = [IsCashierOrAdmin]
 
     def get_queryset(self):
-        queryset = Product.objects.filter(in_stock=True)
+        queryset = Product.objects.filter(in_stock=True).select_related("category")
         category_id = self.request.query_params.get("category")
         if category_id:
             queryset = queryset.filter(category_id=category_id)
@@ -47,25 +61,28 @@ class POSProductListView(generics.ListAPIView):
 class POSFloorListView(generics.ListAPIView):
     queryset = Floor.objects.filter(is_active=True)
     serializer_class = POSFloorSerializer
-    permission_classes = [IsCashier]
+    permission_classes = [IsCashierOrAdmin]
 
 
 class POSTableUpdateView(generics.UpdateAPIView):
     queryset = Table.objects.all()
     serializer_class = POSTableSerializer
-    permission_classes = [IsCashier]
+    permission_classes = [IsCashierOrAdmin]
 
 
 # --- Orders ---
 
 class POSOrderListCreateView(generics.ListCreateAPIView):
     serializer_class = POSOrderSerializer
-    permission_classes = [IsCashier]
+    permission_classes = [IsCashierOrAdmin]
 
     def get_queryset(self):
-        return Order.objects.filter(
-            cashier=self.request.user
-        ).exclude(status__in=["completed", "cancelled"])
+        return (
+            Order.objects.filter(cashier=self.request.user)
+            .exclude(status__in=[Order.Status.COMPLETED, Order.Status.CANCELLED])
+            .select_related("table", "table__floor", "customer", "cashier")
+            .prefetch_related("items__product")
+        )
 
     def perform_create(self, serializer):
         # Get open session for this cashier
@@ -86,14 +103,18 @@ class POSOrderListCreateView(generics.ListCreateAPIView):
 
 class POSOrderDetailView(generics.RetrieveUpdateAPIView):
     serializer_class = POSOrderSerializer
-    permission_classes = [IsCashier]
+    permission_classes = [IsCashierOrAdmin]
 
     def get_queryset(self):
-        return Order.objects.filter(cashier=self.request.user)
+        return (
+            Order.objects.filter(cashier=self.request.user)
+            .select_related("table", "table__floor", "customer", "cashier")
+            .prefetch_related("items__product")
+        )
 
 
 class POSAddItemView(APIView):
-    permission_classes = [IsCashier]
+    permission_classes = [IsCashierOrAdmin]
 
     def post(self, request, pk):
         try:
@@ -110,7 +131,7 @@ class POSAddItemView(APIView):
 
 
 class POSRemoveItemView(APIView):
-    permission_classes = [IsCashier]
+    permission_classes = [IsCashierOrAdmin]
 
     def delete(self, request, pk, item_pk):
         try:
@@ -125,7 +146,7 @@ class POSRemoveItemView(APIView):
 
 
 class POSApplyDiscountView(APIView):
-    permission_classes = [IsCashier]
+    permission_classes = [IsCashierOrAdmin]
 
     def post(self, request, pk):
         try:
@@ -160,7 +181,7 @@ class POSApplyDiscountView(APIView):
 # --- Payment ---
 
 class POSPaymentView(APIView):
-    permission_classes = [IsCashier]
+    permission_classes = [IsCashierOrAdmin]
 
     def post(self, request, pk):
         try:
@@ -185,7 +206,7 @@ class POSPaymentView(APIView):
 # --- Session ---
 
 class POSOpenSessionView(APIView):
-    permission_classes = [IsCashier]
+    permission_classes = [IsCashierOrAdmin]
 
     def post(self, request):
         # Check if already open
@@ -201,9 +222,16 @@ class POSOpenSessionView(APIView):
                 "opened_at": existing.opened_at
             })
 
+        try:
+            opening_cash = parse_cash_amount(
+                request.data.get("opening_cash"), "opening_cash"
+            )
+        except ValueError as e:
+            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
         session = POSSession.objects.create(
             cashier=request.user,
-            opening_cash=request.data.get("opening_cash", 0)
+            opening_cash=opening_cash,
         )
         return Response({
             "message": "Session opened",
@@ -213,7 +241,7 @@ class POSOpenSessionView(APIView):
 
 
 class POSCloseSessionView(APIView):
-    permission_classes = [IsCashier]
+    permission_classes = [IsCashierOrAdmin]
 
     def post(self, request):
         session = POSSession.objects.filter(
@@ -224,9 +252,20 @@ class POSCloseSessionView(APIView):
         if not session:
             return Response({"error": "No open session found"}, status=status.HTTP_404_NOT_FOUND)
 
-        session.closing_cash = request.data.get("closing_cash", 0)
+        try:
+            session.closing_cash = parse_cash_amount(
+                request.data.get("closing_cash"), "closing_cash"
+            )
+        except ValueError as e:
+            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+        # close_session() saves only its own fields, so persist the drawer
+        # count first or the cash-up figure is silently dropped.
+        session.save(update_fields=["closing_cash"])
         session.close_session()
         return Response({
+            "opening_cash": session.opening_cash,
+            "closing_cash": session.closing_cash,
             "message": "Session closed",
             "session_id": session.id,
             "total_orders": session.total_orders,
