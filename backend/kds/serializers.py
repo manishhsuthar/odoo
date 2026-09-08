@@ -16,8 +16,14 @@ class KDSOrderItemSerializer(serializers.ModelSerializer):
 class KDSOrderSerializer(serializers.ModelSerializer):
     items = KDSOrderItemSerializer(many=True, read_only=True)
     table_number = serializers.CharField(source="table.number", read_only=True)
+    # Table.number is optional and blank on tables created on the fly, which
+    # left the ticket header with no identifier at all. The name is always set.
+    table_name = serializers.CharField(source="table.name", read_only=True)
     floor_name = serializers.CharField(source="table.floor.name", read_only=True)
 
     class Meta:
         model = Order
-        fields = ["id", "table_number", "floor_name", "status", "notes", "items", "created_at"]
+        fields = [
+            "id", "table_number", "table_name", "floor_name",
+            "status", "notes", "items", "created_at",
+        ]

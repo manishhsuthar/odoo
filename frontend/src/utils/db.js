@@ -84,6 +84,44 @@ export const deleteOrder = async (id) => {
   await axiosInstance.delete(`/api/orders/${id}/`);
 };
 
+// Kitchen Display
+//
+// The KDS board must NOT use getOrders(): /api/orders/ is cashier/admin only,
+// so a kitchen login gets 403 and an empty board. /api/kds/orders/ is the
+// endpoint scoped to the kitchen -- it allows the kitchen role, returns only
+// the live queue (pending + in progress), and exposes just what a ticket
+// needs rather than customer and payment data.
+//
+// Adapted here into the flat shape the KDS screen renders.
+export const getKDSOrders = async () => {
+  const res = await axiosInstance.get('/api/kds/orders/');
+  const rows = Array.isArray(res.data) ? res.data : [];
+  return rows.map((order) => {
+    const itemsString = (order.items || [])
+      .map((item) => `${item.quantity} x ${item.product_name}`)
+      .join(', ');
+    return {
+      // The screen does string matching on these, so keep them strings.
+      id: String(order.id),
+      displayId: `#${order.id}`,
+      table: order.table_number || order.table_name || '—',
+      floorName: order.floor_name || '',
+      items: itemsString,
+      kdsItems: itemsString,
+      status: order.status || '',
+      notes: order.notes || '',
+      dateTime: order.created_at,
+      // Server-side per-item rows, kept for the status calls.
+      serverItems: order.items || [],
+    };
+  });
+};
+
+export const updateKDSItemStatus = async (itemId, status) => {
+  const res = await axiosInstance.patch(`/api/kds/items/${itemId}/update/`, { status });
+  return camelizeKeys(res.data);
+};
+
 // Customers
 export const getCustomers = async () => {
   const res = await axiosInstance.get('/api/customers/');

@@ -19,7 +19,7 @@ import {
 } from 'lucide-react';
 import useAuth from '../../hooks/useAuth';
 import useTheme from '../../hooks/useTheme';
-import { getOrders, getProducts, getCategories } from '../../utils/db';
+import { getKDSOrders } from '../../utils/db';
 import useSocket from '../../hooks/useSocket';
 import { buildSocketUrl } from '../../utils/wsUrl';
 
@@ -97,7 +97,7 @@ const KDS = () => {
       // Distinguish "no orders" from "the request failed": a failed poll must
       // not be treated as an empty board, or the prune below would discard the
       // chef's bump state for every live ticket.
-      const dbOrders = await getOrders().catch(() => null);
+      const dbOrders = await getKDSOrders().catch(() => null);
       if (!isMountedRef.current) return;
       if (dbOrders === null) return;
 
@@ -325,9 +325,10 @@ const KDS = () => {
       // 2. Search query filter (Order ID, table, or items)
       if (searchQuery.trim()) {
         const query = searchQuery.toLowerCase();
-        const matchesId = ticket.id.toLowerCase().includes(query) || (ticket.displayId && ticket.displayId.toLowerCase().includes(query));
-        const matchesTable = ticket.table.toLowerCase().includes(query);
-        const matchesItems = (ticket.kdsItems || ticket.items || '').toLowerCase().includes(query);
+        const text = (v) => String(v ?? '').toLowerCase();
+        const matchesId = text(ticket.id).includes(query) || text(ticket.displayId).includes(query);
+        const matchesTable = text(ticket.table).includes(query);
+        const matchesItems = text(ticket.kdsItems || ticket.items).includes(query);
         if (!matchesId && !matchesTable && !matchesItems) return false;
       }
 
