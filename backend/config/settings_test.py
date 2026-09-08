@@ -22,6 +22,11 @@ CHANNEL_LAYERS = {
 
 PASSWORD_HASHERS = ["django.contrib.auth.hashers.MD5PasswordHasher"]
 
-# Throttling would make request-count-sensitive tests flaky.
-REST_FRAMEWORK = {**REST_FRAMEWORK, "DEFAULT_THROTTLE_RATES": {}}  # noqa: F405
-REST_FRAMEWORK["DEFAULT_THROTTLE_CLASSES"] = ()
+# Throttling would make request-count-sensitive tests flaky. A rate of None
+# means "no limit"; the keys must still exist, because ScopedRateThrottle
+# raises ImproperlyConfigured when its scope has no entry at all.
+REST_FRAMEWORK = {  # noqa: F405
+    **REST_FRAMEWORK,  # noqa: F405
+    "DEFAULT_THROTTLE_CLASSES": (),
+    "DEFAULT_THROTTLE_RATES": {"anon": None, "user": None, "login": None},
+}

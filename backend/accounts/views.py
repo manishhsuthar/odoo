@@ -4,6 +4,7 @@ from rest_framework import generics, status
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -24,6 +25,11 @@ logger = logging.getLogger(__name__)
 class ThrottledTokenObtainPairView(TokenObtainPairView):
     """Login, rate limited so the endpoint cannot be used to guess passwords."""
 
+    # `throttle_scope` is honoured only by ScopedRateThrottle, which is not in
+    # DEFAULT_THROTTLE_CLASSES. Without naming it here the scope is silently
+    # ignored and the endpoint falls back to the 60/min anon rate shared with
+    # every other unauthenticated route.
+    throttle_classes = [ScopedRateThrottle]
     throttle_scope = "login"
 
 
