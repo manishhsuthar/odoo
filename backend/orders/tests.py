@@ -87,6 +87,43 @@ class KDSOrderEditTestCase(OrderTestBase):
         self.assertNotIn("Classic Burger", order.kds_items)
 
 
+class ClientSuppliedTotalsTestCase(OrderTestBase):
+    def test_client_cannot_dictate_the_order_amount(self):
+        # A full basket submitted with amount=1.00. The server must price it
+        # from the menu (150 + 80) rather than believing the caller.
+        request = drf_request(self.factory, "/api/orders/", {
+            "table": "Table 5",
+            "amount": "1.00",
+            "discountAmount": "999.00",
+            "items": "1 x Classic Burger, 1 x French Fries",
+            "status": "Paid",
+            "paymentMethod": "cash",
+        }, self.cashier)
+        serializer = OrderSerializer(data=request.data, context={"request": request})
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        order = serializer.save(cashier=self.cashier)
+        order.refresh_from_db()
+
+        self.assertEqual(order.subtotal, Decimal("230.00"))
+        self.assertEqual(order.total_amount, Decimal("230.00"))
+        self.assertEqual(order.discount_amount, Decimal("0.00"))
+        self.assertEqual(order.payment.amount_paid, Decimal("230.00"))
+
+    def test_unknown_table_name_does_not_hijack_another_table(self):
+        other = Table.objects.create(name="Table 9", floor=self.floor, capacity=2)
+        request = drf_request(self.factory, "/api/orders/", {
+            "table": "Takeaway", "amount": "0", "items": "1 x French Fries",
+            "status": "Unpaid",
+        }, self.cashier)
+        serializer = OrderSerializer(data=request.data, context={"request": request})
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        order = serializer.save(cashier=self.cashier)
+
+        # Previously this fell back to Table.objects.first().
+        self.assertEqual(order.table.name, "Takeaway")
+        self.assertNotIn(order.table_id, {self.table.pk, other.pk})
+
+
 class OrderTotalsTestCase(OrderTestBase):
     def _order(self):
         return Order.objects.create(cashier=self.cashier, table=self.table)
@@ -260,3 +297,88 @@ class PermissionTestCase(OrderTestBase):
         }, format="json")
         self.assertEqual(response.status_code, 400)
         self.assertIn("password", response.data)
+
+
+class OrderStatusEndpointTestCase(OrderTestBase):
+    def setUp(self):
+        super().setUp()
+        self.client = APIClient()
+        self.client.force_authenticate(self.cashier)
+        self.order = Order.objects.create(
+            cashier=self.cashier, table=self.table, total_amount=Decimal("230.00")
+        )
+
+    def _url(self):
+        return f"/api/orders/{self.order.pk}/status/"
+
+    def test_unknown_status_is_rejected(self):
+        response = self.client.patch(self._url(), {"status": "banana"}, format="json")
+        self.assertEqual(response.status_code, 400)
+        self.order.refresh_from_db()
+        # Previously "banana" was written straight into the column.
+        self.assertEqual(self.order.status, Order.Status.PENDING)
+
+    def test_unknown_payment_method_is_rejected(self):
+        response = self.client.patch(
+            self._url(), {"status": "paid", "payment_method": "bitcoin"}, format="json"
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(Payment.objects.filter(order=self.order).exists())
+
+    def test_settling_records_the_order_total_not_a_client_amount(self):
+        response = self.client.patch(
+            self._url(),
+            {"status": "paid", "payment_method": "cash", "amount_paid": "1.00"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200)
+        payment = Payment.objects.get(order=self.order)
+        self.assertEqual(payment.amount_paid, Decimal("230.00"))
+
+    def test_reverting_to_unpaid_refunds_rather_than_deletes_the_payment(self):
+        self.client.patch(
+            self._url(), {"status": "paid", "payment_method": "cash"}, format="json"
+        )
+        self.client.patch(self._url(), {"status": "unpaid"}, format="json")
+
+        payment = Payment.objects.filter(order=self.order).first()
+        # The audit trail must survive; the old code deleted the row.
+        self.assertIsNotNone(payment)
+        self.assertEqual(payment.status, Payment.Status.REFUNDED)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, Order.Status.PENDING)
+
+    def test_kitchen_staff_cannot_change_order_status(self):
+        chef = User.objects.create_user(
+            email="chef@example.com", password="s3cret-pass-phrase",
+            role="kitchen", full_name="Chef",
+        )
+        client = APIClient()
+        client.force_authenticate(chef)
+        response = client.patch(self._url(), {"status": "paid"}, format="json")
+        self.assertEqual(response.status_code, 403)
+
+    def test_only_admins_can_delete_an_order(self):
+        response = self.client.delete(f"/api/orders/{self.order.pk}/")
+        self.assertEqual(response.status_code, 403)
+        self.assertTrue(Order.objects.filter(pk=self.order.pk).exists())
+
+
+class OrderListQueryCountTestCase(OrderTestBase):
+    def test_order_list_does_not_scale_queries_with_row_count(self):
+        client = APIClient()
+        client.force_authenticate(self.cashier)
+
+        def make_orders(n):
+            for _ in range(n):
+                order = Order.objects.create(cashier=self.cashier, table=self.table)
+                OrderItem.objects.create(order=order, product=self.burger, quantity=1)
+                OrderItem.objects.create(order=order, product=self.fries, quantity=2)
+
+        make_orders(2)
+        with self.assertNumQueries(3) as first:
+            self.assertEqual(client.get("/api/orders/").status_code, 200)
+
+        make_orders(8)
+        with self.assertNumQueries(len(first.captured_queries)):
+            self.assertEqual(client.get("/api/orders/").status_code, 200)

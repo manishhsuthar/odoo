@@ -1,5 +1,41 @@
+import logging
+from decimal import Decimal, InvalidOperation
+
 from rest_framework import serializers
+
 from .models import Order, OrderItem
+
+logger = logging.getLogger(__name__)
+
+
+def resolve_table(table_name):
+    """Find the Table with this name, creating it only if nothing matches.
+
+    The previous implementation fell back to `Table.objects.first()` when the
+    name did not match, silently booking the order onto an unrelated table, and
+    its last-resort create passed `floor=1` -- an int where a Floor instance is
+    required, which raises ValueError.
+    """
+    from floors.models import Floor, Table
+
+    table = Table.objects.filter(name__iexact=table_name).first()
+    if table:
+        return table
+
+    floor = Floor.objects.filter(is_active=True).order_by("id").first()
+    if floor is None:
+        floor = Floor.objects.create(name="Main Floor")
+    table, _ = Table.objects.get_or_create(
+        floor=floor, name=table_name, defaults={"capacity": 4}
+    )
+    return table
+
+
+def to_decimal(value, default=Decimal("0")):
+    try:
+        return Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        return default
 
 
 class OrderItemSerializer(serializers.ModelSerializer):
@@ -42,13 +78,7 @@ class OrderSerializer(serializers.ModelSerializer):
         # 1. Resolve Table if provided
         table_name = data.get("table")
         if table_name:
-            from floors.models import Table
-            try:
-                table_obj = Table.objects.filter(name__iexact=table_name).first()
-                if table_obj:
-                    instance.table = table_obj
-            except Exception:
-                pass
+            instance.table = resolve_table(table_name)
 
         # 2. Resolve Coupon
         coupon_code = data.get("couponCode") or data.get("coupon_code")
@@ -72,17 +102,8 @@ class OrderSerializer(serializers.ModelSerializer):
             elif status_lower == "cancelled":
                 instance.status = "cancelled"
 
-        discount_amt = data.get("discountAmount") or data.get("discount_amount")
-        if discount_amt is not None:
-            instance.discount_amount = discount_amt
-
-        total_amt = data.get("amount") or data.get("total_amount")
-        if total_amt is not None:
-            instance.total_amount = total_amt
-            if discount_amt is not None:
-                instance.subtotal = float(total_amt) + float(discount_amt)
-            else:
-                instance.subtotal = float(total_amt) + float(instance.discount_amount)
+        # Client-supplied `amount` / `discountAmount` are ignored: totals come
+        # from calculate_totals() below, which prices the lines from the menu.
 
         notes = data.get("notes")
         if notes is not None:
@@ -117,7 +138,7 @@ class OrderSerializer(serializers.ModelSerializer):
                     name_key = prod_name.strip().lower()
                     new_totals[name_key] = new_totals.get(name_key, 0) + qty
                 except Exception as e:
-                    print(f"Error parsing part: {e}")
+                    logger.warning("Could not parse order item %r: %s", part, e)
 
             # For any product in new_totals, see if it is added or quantity increased
             kds_parts = []
@@ -142,9 +163,6 @@ class OrderSerializer(serializers.ModelSerializer):
                 instance.kds_items = ", ".join(kds_parts)
             instance.save()
 
-            # Recalculate totals across all items (original + newly added)
-            instance.calculate_totals()
-
             # Send WebSocket update
             from channels.layers import get_channel_layer
             from asgiref.sync import async_to_sync
@@ -164,7 +182,10 @@ class OrderSerializer(serializers.ModelSerializer):
                     }
                 )
             except Exception as e:
-                print(f"Failed to send KDS update via WebSocket: {e}")
+                logger.warning("Failed to send KDS update via WebSocket: %s", e)
+
+        # Recalculate totals from the current lines before anything is settled.
+        instance.calculate_totals()
 
         # Handle Payment if status is Paid/Completed or paymentMethod is specified
         payment_method = data.get("paymentMethod") or data.get("payment_method")
@@ -198,15 +219,7 @@ class OrderSerializer(serializers.ModelSerializer):
         if not table_name:
             raise serializers.ValidationError({"table": "Table name is required"})
 
-        from floors.models import Table
-        try:
-            table_obj = Table.objects.filter(name__iexact=table_name).first()
-            if not table_obj:
-                table_obj = Table.objects.first()
-                if not table_obj:
-                    table_obj = Table.objects.create(name=table_name, floor=1, capacity=4)
-        except Exception as e:
-            raise serializers.ValidationError({"table": f"Error resolving table: {str(e)}"})
+        table_obj = resolve_table(table_name)
 
         # Preserve Ticket Continuity: if an active order exists for this table, update it instead of creating a new ticket
         if table_obj and table_name.strip().lower() != "takeaway":
@@ -236,20 +249,16 @@ class OrderSerializer(serializers.ModelSerializer):
             elif status_lower == "cancelled":
                 backend_status = "cancelled"
 
-        # 4. Create the Order
-        discount_amt = data.get("discountAmount") or 0
-        total_amt = data.get("amount") or 0
-        subtotal = float(total_amt) + float(discount_amt)
-
+        # 4. Create the Order.
+        # Totals are deliberately NOT taken from the request: they are derived
+        # from menu prices by calculate_totals() once the items exist. Trusting
+        # the client here let any caller settle a full basket for any amount.
         order = Order.objects.create(
             cashier=validated_data.get("cashier") or request.user,
             customer=validated_data.get("customer"),
             table=table_obj,
             coupon=coupon_obj,
             status=backend_status,
-            subtotal=subtotal,
-            discount_amount=discount_amt,
-            total_amount=total_amt,
             notes=data.get("notes", "")
         )
 
@@ -281,7 +290,10 @@ class OrderSerializer(serializers.ModelSerializer):
                             status="pending"
                         )
                 except Exception as e:
-                    print(f"Error parsing order item part '{part}': {str(e)}")
+                    logger.warning("Could not parse order item %r: %s", part, e)
+
+            # Derive the authoritative totals from the lines just created.
+            order.calculate_totals()
 
             # Send WebSocket update
             from channels.layers import get_channel_layer
@@ -302,7 +314,7 @@ class OrderSerializer(serializers.ModelSerializer):
                     }
                 )
             except Exception as e:
-                print(f"Failed to send KDS update via WebSocket: {e}")
+                logger.warning("Failed to send KDS update via WebSocket: %s", e)
 
         # Handle Payment if status is Paid/Completed
         payment_method = data.get("paymentMethod") or data.get("payment_method")
@@ -317,7 +329,7 @@ class OrderSerializer(serializers.ModelSerializer):
                 processed_by=request.user,
                 method=method_lower,
                 status="completed",
-                amount_paid=total_amt
+                amount_paid=order.total_amount
             )
 
         return order
