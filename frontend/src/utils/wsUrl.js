@@ -1,3 +1,5 @@
+import { getAccessToken } from '../services/tokenStore';
+
 // Builds an authenticated websocket URL for the backend.
 //
 // The browser WebSocket API cannot set an Authorization header on the
@@ -5,7 +7,7 @@
 // by the server's JWTAuthMiddleware. Because query strings can end up in proxy
 // and server access logs, access tokens are deliberately short-lived.
 export const buildSocketUrl = (path) => {
-  const token = localStorage.getItem('token');
+  const token = getAccessToken();
   if (!token) return null; // No session yet: do not attempt to connect.
 
   const defaultBackendHost =

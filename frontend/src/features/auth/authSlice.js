@@ -1,5 +1,11 @@
 import { createSlice } from '@reduxjs/toolkit';
 
+// This slice mirrors auth state for components that read from the store. It
+// deliberately performs no storage side effects: reducers must stay pure, and
+// token persistence is owned by services/tokenStore so a single place decides
+// what a session consists of. The previous logoutSuccess removed only the
+// access token, leaving the refresh token and cached user behind.
+
 const initialState = {
   user: null,
   token: null,
@@ -21,7 +27,6 @@ const authSlice = createSlice({
       state.isAuthenticated = true;
       state.user = action.payload.user;
       state.token = action.payload.token;
-      localStorage.setItem('token', action.payload.token);
     },
     loginFailure: (state, action) => {
       state.isLoading = false;
@@ -31,7 +36,6 @@ const authSlice = createSlice({
       state.user = null;
       state.token = null;
       state.isAuthenticated = false;
-      localStorage.removeItem('token');
     },
   },
 });
