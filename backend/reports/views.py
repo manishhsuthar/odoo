@@ -13,25 +13,68 @@ from decimal import Decimal
 
 
 def get_completed_orders():
-    return Order.objects.exclude(status__iexact="cancelled").distinct()
+    """Orders that actually produced revenue.
+
+    This previously only excluded cancelled orders, so every pending and
+    unpaid ticket was counted as revenue. Totals on the dashboard ran ahead of
+    the money actually taken, and grew further every time a ticket was left
+    open.
+    """
+    return Order.objects.filter(status=Order.Status.COMPLETED)
 
 
 def get_completed_order_items():
-    return OrderItem.objects.exclude(order__status__iexact="cancelled").distinct()
+    return OrderItem.objects.filter(order__status=Order.Status.COMPLETED)
+
+
+def _parse_date(raw):
+    """Accept `YYYY-MM-DD` or a full ISO timestamp; None if unusable."""
+    if not raw:
+        return None
+    text = str(raw).split("T")[0].strip()
+    try:
+        return datetime.strptime(text, "%Y-%m-%d").date()
+    except ValueError:
+        return None
 
 
 def apply_date_filter(queryset, request, prefix=""):
-    date_from = request.query_params.get("from")
-    date_to = request.query_params.get("to")
+    # Unparsable values used to reach the ORM and raise ValidationError, so a
+    # stray "?from=last-week" returned a 500 instead of being ignored.
+    date_from = _parse_date(request.query_params.get("from"))
+    date_to = _parse_date(request.query_params.get("to"))
+
+    if date_from and date_to and date_from > date_to:
+        date_from, date_to = date_to, date_from
+
     if date_from:
-        clean_from = str(date_from).split("T")[0] if "T" in str(date_from) else str(date_from)
-        filter_kwargs = {f"{prefix}created_at__date__gte": clean_from}
-        queryset = queryset.filter(**filter_kwargs)
+        queryset = queryset.filter(**{f"{prefix}created_at__date__gte": date_from})
     if date_to:
-        clean_to = str(date_to).split("T")[0] if "T" in str(date_to) else str(date_to)
-        filter_kwargs = {f"{prefix}created_at__date__lte": clean_to}
-        queryset = queryset.filter(**filter_kwargs)
+        queryset = queryset.filter(**{f"{prefix}created_at__date__lte": date_to})
     return queryset
+
+
+def make_product_lookup():
+    """Resolve products by name, memoised for the life of one request.
+
+    The kds_items fallbacks ran this query inside a nested loop -- once per
+    parsed line of every order in the range. The cache is created per call
+    rather than at module level so it is neither shared between threads nor
+    retained between requests.
+    """
+    cache = {}
+
+    def lookup(name):
+        key = name.strip().lower()
+        if key not in cache:
+            cache[key] = (
+                Product.objects.select_related("category")
+                .filter(Q(name__iexact=name) | Q(name__icontains=name))
+                .first()
+            )
+        return cache[key]
+
+    return lookup
 
 
 class ReportsSummaryView(APIView):
@@ -146,6 +189,7 @@ class TopProductsView(APIView):
 
         # Fallback to order.kds_items if OrderItems are missing but completed orders exist
         if not data:
+            product_lookup = make_product_lookup()
             orders = get_completed_orders()
             orders = apply_date_filter(orders, request)
             product_totals = {}
@@ -165,7 +209,7 @@ class TopProductsView(APIView):
                     name = name.strip()
                     if product_param and product_param.lower() not in name.lower():
                         continue
-                    prod_obj = Product.objects.filter(Q(name__iexact=name) | Q(name__icontains=name)).first()
+                    prod_obj = product_lookup(name)
                     price = prod_obj.price if prod_obj else Decimal("0")
                     if price == Decimal("0") and order.total_amount > 0 and len(parts) > 0:
                         price = order.total_amount / Decimal(len(parts))
@@ -223,6 +267,7 @@ class TopCategoriesView(APIView):
 
         # Fallback to parsing order.kds_items if OrderItems are missing but completed orders exist
         if not data:
+            product_lookup = make_product_lookup()
             orders = get_completed_orders()
             orders = apply_date_filter(orders, request)
             cat_totals = {}
@@ -240,7 +285,7 @@ class TopCategoriesView(APIView):
                     else:
                         qty, name = 1, part
                     name = name.strip()
-                    prod_obj = Product.objects.filter(Q(name__iexact=name) | Q(name__icontains=name)).first()
+                    prod_obj = product_lookup(name)
                     cat_name = prod_obj.category.name if (prod_obj and prod_obj.category) else "Other"
                     if category_param and category_param.lower() not in cat_name.lower():
                         continue
