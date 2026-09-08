@@ -21,9 +21,10 @@ import useAuth from '../../hooks/useAuth';
 import useTheme from '../../hooks/useTheme';
 import { getOrders, getProducts, getCategories } from '../../utils/db';
 import useSocket from '../../hooks/useSocket';
+import { buildSocketUrl } from '../../utils/wsUrl';
 
 const KDS = () => {
-  const { user, logout } = useAuth();
+  const { user, token, logout } = useAuth();
   const { theme, toggleTheme } = useTheme();
   const navigate = useNavigate();
 
@@ -146,22 +147,9 @@ const KDS = () => {
     return () => clearInterval(interval);
   }, []);
 
-  // Connect to KDS Websocket channel
-  const wsUrl = useMemo(() => {
-    const defaultBackendHost = (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
-      ? 'http://localhost:8000'
-      : window.location.origin;
-    const baseUrl = import.meta.env.VITE_API_BASE_URL || defaultBackendHost;
-
-    try {
-      const parsed = new URL(baseUrl);
-      const scheme = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
-      return `${scheme}//${parsed.host}/ws/kds/`;
-    } catch {
-      const scheme = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      return `${scheme}//${window.location.host}/ws/kds/`;
-    }
-  }, []);
+  // Connect to KDS Websocket channel. The URL carries the access token, so it
+  // is rebuilt whenever the session token changes (login, refresh, logout).
+  const wsUrl = useMemo(() => buildSocketUrl('/ws/kds/'), [token]);
 
   const handleSocketMessage = useCallback((message) => {
     if (message.type === 'ORDER_CREATED' || message.type === 'ORDER_UPDATED' || message.type === 'ITEM_UPDATED') {
