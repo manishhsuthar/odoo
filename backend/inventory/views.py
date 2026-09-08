@@ -1,19 +1,17 @@
 from rest_framework import generics, permissions, status
 from rest_framework.views import APIView
 from rest_framework.response import Response
+from accounts.permissions import IsAdminRole
 from .models import InventoryItem, InventoryLog
 from .serializers import InventoryItemSerializer, RestockSerializer, AdjustmentSerializer
 from .utils import deduct_inventory
 
 
-class IsAdmin(permissions.BasePermission):
-    def has_permission(self, request, view):
-        return request.user.is_authenticated and request.user.role == "admin"
 
 
 class InventoryListView(generics.ListCreateAPIView):
     serializer_class = InventoryItemSerializer
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdminRole]
 
     def get_queryset(self):
         queryset = InventoryItem.objects.select_related("product__category").prefetch_related("logs")
@@ -37,11 +35,11 @@ class InventoryListView(generics.ListCreateAPIView):
 class InventoryDetailView(generics.RetrieveUpdateAPIView):
     queryset = InventoryItem.objects.all()
     serializer_class = InventoryItemSerializer
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdminRole]
 
 
 class RestockView(APIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdminRole]
 
     def post(self, request, pk):
         try:
@@ -74,7 +72,7 @@ class RestockView(APIView):
 
 
 class AdjustmentView(APIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdminRole]
 
     def post(self, request, pk):
         try:
@@ -115,7 +113,7 @@ class AdjustmentView(APIView):
 
 
 class InventoryAlertsView(APIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdminRole]
 
     def get(self, request):
         all_items = list(InventoryItem.objects.select_related("product"))

@@ -1,6 +1,7 @@
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import permissions
+from accounts.permissions import IsAdminRole
 from django.db.models import Sum, Count, Avg, F, Q
 from django.db.models.functions import TruncDate
 from orders.models import Order, OrderItem
@@ -9,9 +10,6 @@ from datetime import datetime
 from decimal import Decimal
 
 
-class IsAdmin(permissions.BasePermission):
-    def has_permission(self, request, view):
-        return request.user.is_authenticated and request.user.role == "admin"
 
 
 def get_completed_orders():
@@ -37,7 +35,7 @@ def apply_date_filter(queryset, request, prefix=""):
 
 
 class ReportsSummaryView(APIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdminRole]
 
     def get(self, request):
         queryset = get_completed_orders()
@@ -57,7 +55,7 @@ class ReportsSummaryView(APIView):
 
 
 class SalesTrendView(APIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdminRole]
 
     def get(self, request):
         queryset = get_completed_orders()
@@ -74,7 +72,7 @@ class SalesTrendView(APIView):
 
 
 class TopOrdersView(APIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdminRole]
 
     def get(self, request):
         queryset = get_completed_orders()
@@ -112,7 +110,7 @@ class TopOrdersView(APIView):
 
 
 class TopProductsView(APIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdminRole]
 
     def get(self, request):
         queryset = get_completed_order_items()
@@ -189,7 +187,7 @@ class TopProductsView(APIView):
 
 
 class TopCategoriesView(APIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdminRole]
 
     def get(self, request):
         queryset = get_completed_order_items()

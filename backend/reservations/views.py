@@ -1,20 +1,18 @@
 from rest_framework import generics, permissions, status
 from rest_framework.views import APIView
 from rest_framework.response import Response
+from accounts.permissions import IsAdminRole
 from django.utils import timezone
 from .models import Reservation
 from .serializers import ReservationSerializer
 
 
-class IsAdmin(permissions.BasePermission):
-    def has_permission(self, request, view):
-        return request.user.is_authenticated and request.user.role == "admin"
 
 
 class ReservationListCreateView(generics.ListCreateAPIView):
     queryset = Reservation.objects.all()
     serializer_class = ReservationSerializer
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdminRole]
 
     def get_queryset(self):
         queryset = super().get_queryset()
@@ -45,11 +43,11 @@ class ReservationListCreateView(generics.ListCreateAPIView):
 class ReservationDetailView(generics.RetrieveUpdateDestroyAPIView):
     queryset = Reservation.objects.all()
     serializer_class = ReservationSerializer
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdminRole]
 
 
 class ReservationCheckInView(APIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdminRole]
 
     def post(self, request, pk):
         try:
@@ -70,7 +68,7 @@ class ReservationCheckInView(APIView):
 
 
 class ReservationCancelView(APIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdminRole]
 
     def post(self, request, pk):
         try:
@@ -88,7 +86,7 @@ class ReservationCancelView(APIView):
 
 
 class UpcomingReservationsView(APIView):
-    permission_classes = [IsAdmin]
+    permission_classes = [IsAdminRole]
 
     def get(self, request):
         today = timezone.now().date()
