@@ -66,7 +66,7 @@ class RestockView(APIView):
             )
 
             if quantity_before == 0:
-                item.product.is_available = True
+                item.product.in_stock = True
                 item.product.save()
 
             return Response(InventoryItemSerializer(item).data)
@@ -105,7 +105,7 @@ class AdjustmentView(APIView):
 
             from .utils import deduct_inventory
             if item.is_out_of_stock():
-                item.product.is_available = False
+                item.product.in_stock = False
                 item.product.save()
             elif item.is_low_stock():
                 pass

@@ -16,7 +16,7 @@ class POSProductSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Product
-        fields = ["id", "name", "category", "category_name", "price", "image", "preparation_time", "is_available"]
+        fields = ["id", "name", "category", "category_name", "price", "image", "preparation_time", "in_stock"]
 
 
 class POSTableSerializer(serializers.ModelSerializer):

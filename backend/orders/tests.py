@@ -27,13 +27,13 @@ class KDSOrderEditTestCase(TestCase):
             name="Classic Burger",
             price=150.00,
             category=self.category,
-            is_available=True
+            in_stock=True
         )
         self.fries = Product.objects.create(
             name="French Fries",
             price=80.00,
             category=self.category,
-            is_available=True
+            in_stock=True
         )
         
         self.factory = APIRequestFactory()

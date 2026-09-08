@@ -35,7 +35,7 @@ class POSProductListView(generics.ListAPIView):
     permission_classes = [IsCashier]
 
     def get_queryset(self):
-        queryset = Product.objects.filter(is_available=True)
+        queryset = Product.objects.filter(in_stock=True)
         category_id = self.request.query_params.get("category")
         if category_id:
             queryset = queryset.filter(category_id=category_id)

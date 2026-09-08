@@ -29,7 +29,7 @@ def deduct_inventory(order_item, performed_by=None):
     channel_layer = get_channel_layer()
 
     if inventory.is_out_of_stock():
-        inventory.product.is_available = False
+        inventory.product.in_stock = False
         inventory.product.save()
         async_to_sync(channel_layer.group_send)(
             "admin_alerts",
