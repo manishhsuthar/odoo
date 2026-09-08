@@ -1,4 +1,5 @@
 import axiosInstance from './axios';
+import { getRefreshToken } from './tokenStore';
 
 const authService = {
   login: async (email, password) => {
@@ -11,7 +12,7 @@ const authService = {
       full_name: name,
       email,
       password,
-      role: role.toLowerCase()
+      role: role.toLowerCase(),
     });
     return response.data;
   },
@@ -21,8 +22,20 @@ const authService = {
     return response.data;
   },
 
+  changePassword: async (currentPassword, newPassword) => {
+    const response = await axiosInstance.post('/api/auth/password/', {
+      current_password: currentPassword,
+      new_password: newPassword,
+    });
+    return response.data;
+  },
+
+  // The server blacklists the refresh token, so it must be sent along.
+  // Without it the "logged out" session stays mintable for days.
   logout: async () => {
-    const response = await axiosInstance.post('/api/auth/logout/');
+    const response = await axiosInstance.post('/api/auth/logout/', {
+      refresh: getRefreshToken(),
+    });
     return response.data;
   },
 };

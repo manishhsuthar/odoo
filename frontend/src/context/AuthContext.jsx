@@ -1,204 +1,211 @@
-import React, { createContext, useState, useEffect } from 'react';
+import React, { createContext, useState, useEffect, useCallback, useMemo } from 'react';
 import authAPI from '../services/authService';
+import {
+  clearSession,
+  getAccessToken,
+  setTokens,
+  setUser as persistUser,
+} from '../services/tokenStore';
 import store from '../store/store';
 import { loginSuccess, logoutSuccess } from '../features/auth/authSlice';
 
 export const AuthContext = createContext(null);
 
+const toUserInfo = (userData) => ({
+  id: userData.id,
+  email: userData.email,
+  name: userData.full_name,
+  role: userData.role,
+});
+
+// Local attendance ledger, shown on the Employees and POS screens. Kept in
+// localStorage across sessions on purpose; capped so a long-lived terminal
+// cannot grow it without bound.
+const MAX_SHIFT_LOGS = 500;
+
+const readShiftLogs = () => {
+  try {
+    const raw = localStorage.getItem('employee_logs');
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+};
+
+const writeShiftLogs = (logs) => {
+  try {
+    localStorage.setItem('employee_logs', JSON.stringify(logs.slice(0, MAX_SHIFT_LOGS)));
+  } catch (e) {
+    console.error('Failed to persist shift logs:', e);
+  }
+};
+
+const openShift = (userData) => {
+  const logs = readShiftLogs();
+  // Close any shift left open for this person by an earlier crash or tab close.
+  logs.forEach((log) => {
+    if (log.employeeEmail === userData.email && !log.logoutTime) {
+      log.logoutTime = new Date().toISOString();
+    }
+  });
+  logs.unshift({
+    id: `log_${Date.now()}`,
+    employeeEmail: userData.email,
+    employeeName: userData.full_name,
+    role: userData.role,
+    loginTime: new Date().toISOString(),
+    logoutTime: null,
+  });
+  writeShiftLogs(logs);
+};
+
+const closeShift = (email) => {
+  const logs = readShiftLogs();
+  const active = logs.findIndex((log) => log.employeeEmail === email && !log.logoutTime);
+  if (active !== -1) {
+    logs[active].logoutTime = new Date().toISOString();
+    writeShiftLogs(logs);
+  }
+};
+
 export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null);
   const [token, setToken] = useState(null);
-  const [employees, setEmployees] = useState([]);
   const [loading, setLoading] = useState(true);
 
-  const clearSessionState = () => {
+  const clearSessionState = useCallback(() => {
     setUser(null);
     setToken(null);
-    localStorage.removeItem('token');
-    localStorage.removeItem('user');
-    localStorage.removeItem('refreshToken');
-    localStorage.removeItem('pos_session_logs');
-    sessionStorage.clear();
-    if (store) {
-      try {
-        store.dispatch(logoutSuccess());
-      } catch (e) {
-        console.error('Failed to dispatch logout to store:', e);
-      }
+    clearSession();
+    try {
+      store.dispatch(logoutSuccess());
+    } catch (e) {
+      console.error('Failed to dispatch logout to store:', e);
     }
-  };
+  }, []);
+
+  const adoptSession = useCallback((userData, accessToken) => {
+    const userInfo = toUserInfo(userData);
+    setUser(userInfo);
+    setToken(accessToken);
+    persistUser(userInfo);
+    try {
+      store.dispatch(loginSuccess({ user: userInfo, token: accessToken }));
+    } catch (e) {
+      console.error('Failed to dispatch loginSuccess:', e);
+    }
+    return userInfo;
+  }, []);
 
   useEffect(() => {
-    const verifySession = async () => {
-      const storedToken = localStorage.getItem('token');
+    let cancelled = false;
 
+    const verifySession = async () => {
+      const storedToken = getAccessToken();
       if (!storedToken) {
         clearSessionState();
-        setLoading(false);
+        if (!cancelled) setLoading(false);
         return;
       }
 
       try {
-        // Validate token with backend API (/api/auth/me/) before trusting session
+        // Never trust the cached user blob: the role that gates every route
+        // comes from the server on each boot. The axios interceptor
+        // transparently refreshes an expired access token here.
         const userData = await authAPI.getCurrentUser();
-        if (userData && userData.id && userData.role) {
-          const userInfo = {
-            id: userData.id,
-            email: userData.email,
-            name: userData.full_name,
-            role: userData.role,
-          };
-          setUser(userInfo);
-          setToken(storedToken);
-          localStorage.setItem('user', JSON.stringify(userInfo));
-          if (store) {
-            try {
-              store.dispatch(loginSuccess({ user: userInfo, token: storedToken }));
-            } catch (e) {
-              console.error('Failed to dispatch loginSuccess:', e);
-            }
-          }
+        if (cancelled) return;
+        if (userData?.id && userData?.role) {
+          // Re-read: the interceptor may have rotated the token mid-flight.
+          adoptSession(userData, getAccessToken());
         } else {
           clearSessionState();
         }
-      } catch (err) {
-        // Token is invalid, expired, or revoked by backend -> purge session completely
-        clearSessionState();
+      } catch {
+        if (!cancelled) clearSessionState();
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     };
 
     verifySession();
+    return () => {
+      cancelled = true;
+    };
+  }, [clearSessionState, adoptSession]);
 
-    const storedEmployees = localStorage.getItem('employees');
-    if (storedEmployees) {
-      try {
-        setEmployees(JSON.parse(storedEmployees));
-      } catch (e) {
-        setEmployees([]);
-      }
-    } else {
-      setEmployees([]);
-      localStorage.setItem('employees', '[]');
-    }
-
-    if (!localStorage.getItem('employee_logs')) {
-      localStorage.setItem('employee_logs', '[]');
-    }
-  }, []);
-
-  const login = async (email, password) => {
-    // 1. Purge any previous session/user data before starting new login attempt
-    clearSessionState();
-
-    try {
-      // 2. Authenticate with backend API
-      const data = await authAPI.login(email, password);
-      const accessToken = data.access;
-      if (!accessToken) {
-        throw new Error('No access token returned from server');
-      }
-
-      // 3. Temporarily set token in localStorage and state for user verification
-      localStorage.setItem('token', accessToken);
-      setToken(accessToken);
-
-      // 4. Always fetch verified user profile and role from backend (/api/auth/me/)
-      const userData = await authAPI.getCurrentUser();
-      const userInfo = {
-        id: userData.id,
-        email: userData.email,
-        name: userData.full_name,
-        role: userData.role,
-      };
-
-      setUser(userInfo);
-      localStorage.setItem('user', JSON.stringify(userInfo));
-
-      if (store) {
-        try {
-          store.dispatch(loginSuccess({ user: userInfo, token: accessToken }));
-        } catch (e) {
-          console.error('Failed to dispatch loginSuccess:', e);
-        }
-      }
-
-      // Record employee shift if non-admin
-      if (userData.role !== 'admin') {
-        const storedLogs = localStorage.getItem('employee_logs');
-        const logs = storedLogs ? JSON.parse(storedLogs) : [];
-        logs.forEach(log => {
-          if (log.employeeEmail === userData.email && !log.logoutTime) {
-            log.logoutTime = new Date().toISOString();
-          }
-        });
-        logs.unshift({
-          id: `log_${Date.now()}`,
-          employeeEmail: userData.email,
-          employeeName: userData.full_name,
-          role: userData.role,
-          loginTime: new Date().toISOString(),
-          logoutTime: null
-        });
-        localStorage.setItem('employee_logs', JSON.stringify(logs));
-      }
-
-      return { success: true, role: userData.role };
-    } catch (err) {
-      // Failed login: ensure session remains completely cleared
+  const login = useCallback(
+    async (email, password) => {
+      // Purge anything left by a previous user on this terminal first.
       clearSessionState();
-      const message = err.response?.data?.detail || err.response?.data?.message || err.message || 'Invalid email or password';
-      return { success: false, error: message };
-    }
-  };
 
-  const registerEmployee = async (name, email, password, role = 'cashier') => {
+      try {
+        const data = await authAPI.login(email, password);
+        if (!data?.access) {
+          throw new Error('No access token returned from server');
+        }
+        // Both tokens must be stored: without the refresh token the session
+        // dies as soon as the short-lived access token expires.
+        setTokens({ access: data.access, refresh: data.refresh });
+
+        const userData = await authAPI.getCurrentUser();
+        const userInfo = adoptSession(userData, data.access);
+        if (userInfo.role !== 'admin') {
+          openShift(userData);
+        }
+        return { success: true, role: userInfo.role };
+      } catch (err) {
+        clearSessionState();
+        const message =
+          err.response?.data?.detail ||
+          err.response?.data?.message ||
+          'Invalid email or password';
+        return { success: false, error: message };
+      }
+    },
+    [clearSessionState, adoptSession]
+  );
+
+  const registerEmployee = useCallback(async (name, email, password, role = 'cashier') => {
     try {
       const created = await authAPI.register(name, email, password, role);
       return { success: true, employee: created };
     } catch (err) {
-      const message = err.response?.data?.detail || err.response?.data?.message || 'Failed to register employee';
+      const data = err.response?.data;
+      const message =
+        data?.detail ||
+        data?.message ||
+        (data?.password && [].concat(data.password).join(' ')) ||
+        (data?.email && [].concat(data.email).join(' ')) ||
+        'Failed to register employee';
       return { success: false, error: message };
     }
-  };
+  }, []);
 
-  const logout = async () => {
+  const logout = useCallback(async () => {
     if (user && user.role !== 'admin') {
-      const storedLogs = localStorage.getItem('employee_logs');
-      if (storedLogs) {
-        try {
-          const logs = JSON.parse(storedLogs);
-          const activeLogIndex = logs.findIndex(log => log.employeeEmail === user.email && !log.logoutTime);
-          if (activeLogIndex !== -1) {
-            logs[activeLogIndex].logoutTime = new Date().toISOString();
-            localStorage.setItem('employee_logs', JSON.stringify(logs));
-          }
-        } catch (e) {
-          console.error('Error updating shift log on logout:', e);
-        }
-      }
+      closeShift(user.email);
     }
-
     try {
       await authAPI.logout();
-    } catch (e) {
-      // Ignore backend logout errors
+    } catch {
+      // Server-side blacklisting is best effort; local state is cleared either way.
     }
-
     clearSessionState();
-  };
+  }, [clearSessionState, user]);
 
-  const value = {
-    user,
-    token,
-    loading,
-    employees,
-    login,
-    registerEmployee,
-    logout,
-    isAuthenticated: !!(user && token),
-  };
+  const value = useMemo(
+    () => ({
+      user,
+      token,
+      loading,
+      login,
+      registerEmployee,
+      logout,
+      isAuthenticated: !!(user && token),
+    }),
+    [user, token, loading, login, registerEmployee, logout]
+  );
 
   return (
     <AuthContext.Provider value={value}>
@@ -206,4 +213,3 @@ export const AuthProvider = ({ children }) => {
     </AuthContext.Provider>
   );
 };
-
