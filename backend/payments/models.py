@@ -1,4 +1,8 @@
-from django.db import models
+from decimal import Decimal
+
+from django.db import models, transaction
+from django.db.models import F
+
 from orders.models import Order
 from accounts.models import User
 
@@ -30,15 +34,40 @@ class Payment(models.Model):
     def save(self, *args, **kwargs):
         # Auto calculate change for cash payments
         if self.method == self.Method.CASH:
-            self.change_returned = max(self.amount_paid - self.order.total_amount, 0)
-        super().save(*args, **kwargs)
+            self.change_returned = max(
+                self.amount_paid - self.order.total_amount, Decimal("0")
+            )
+        else:
+            self.change_returned = Decimal("0")
 
-        # Mark order as completed when payment is completed
-        if self.status == self.Status.COMPLETED:
-            self.order.status = "completed"
-            self.order.save()
+        # Only the transition into "completed" should have side effects.
+        # Previously every save() while status == completed re-ran them, and
+        # the order-status endpoint saves the same Payment repeatedly, so a
+        # coupon's used_count climbed on each call until it hit max_uses and
+        # the coupon stopped working for everyone.
+        became_completed = self.status == self.Status.COMPLETED
+        if self.pk:
+            previous_status = (
+                Payment.objects.filter(pk=self.pk)
+                .values_list("status", flat=True)
+                .first()
+            )
+            became_completed = (
+                self.status == self.Status.COMPLETED
+                and previous_status != self.Status.COMPLETED
+            )
 
-            # Increment coupon used count if applied
-            if self.order.coupon:
-                self.order.coupon.used_count += 1
-                self.order.coupon.save()
+        with transaction.atomic():
+            super().save(*args, **kwargs)
+
+            if became_completed:
+                if self.order.status != Order.Status.COMPLETED:
+                    self.order.status = Order.Status.COMPLETED
+                    self.order.save(update_fields=["status", "updated_at"])
+
+                if self.order.coupon_id:
+                    # F() so two tills settling at once cannot lose a count to
+                    # a read-modify-write race.
+                    type(self.order.coupon).objects.filter(
+                        pk=self.order.coupon_id
+                    ).update(used_count=F("used_count") + 1)

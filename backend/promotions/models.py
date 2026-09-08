@@ -19,6 +19,17 @@ class Promotion(models.Model):
     def __str__(self):
         return f"{self.name} ({self.discount_type} — {self.discount_value})"
 
+    def applies_today(self):
+        """Whether today falls inside the promotion window.
+
+        Order totals previously honoured `is_active` alone, so an expired or
+        not-yet-started promotion still discounted every order.
+        """
+        from django.utils import timezone
+
+        today = timezone.localdate()
+        return self.start_date <= today <= self.end_date
+
 
 class Coupon(models.Model):
     class DiscountType(models.TextChoices):

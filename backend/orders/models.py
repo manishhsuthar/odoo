@@ -1,4 +1,7 @@
-from django.db import models
+from decimal import Decimal, ROUND_HALF_UP
+
+from django.db import models, transaction
+from django.db.models import F
 from accounts.models import User
 from customers.models import Customer
 from floors.models import Table
@@ -42,30 +45,49 @@ class Order(models.Model):
     def __str__(self):
         return f"Order #{self.id} — Table {self.table.number} ({self.status})"
 
+    @staticmethod
+    def _money(value):
+        """Round to the 2 decimal places the DecimalField columns actually store."""
+        return Decimal(value).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    def _discount_for(self, rule):
+        """Discount contributed by a Promotion or Coupon, or zero if it does not apply."""
+        if rule is None or self.subtotal < rule.min_order_amount:
+            return Decimal("0")
+        if rule.discount_type == "percentage":
+            return self._money(self.subtotal * rule.discount_value / Decimal("100"))
+        return self._money(rule.discount_value)
+
     def calculate_totals(self):
-        from decimal import Decimal
+        if self.pk is None:
+            raise ValueError("calculate_totals() requires a saved Order")
 
-        self.subtotal = sum(item.subtotal for item in self.items.all())
-        self.discount_amount = Decimal("0")
+        # start=Decimal("0") matters: an order with no items previously produced
+        # the int 0 and mixed int/Decimal arithmetic downstream.
+        self.subtotal = self._money(
+            sum((item.subtotal for item in self.items.all()), Decimal("0"))
+        )
 
-        if self.promotion and self.promotion.is_active and self.subtotal >= self.promotion.min_order_amount:
-            if self.promotion.discount_type == "percentage":
-                self.discount_amount = (self.subtotal * self.promotion.discount_value) / 100
-            else:
-                self.discount_amount = self.promotion.discount_value
+        discount = Decimal("0")
 
-        if self.coupon and self.coupon.is_valid() and self.subtotal >= self.coupon.min_order_amount:
-            if self.coupon.discount_type == "percentage":
-                self.discount_amount += (self.subtotal * self.coupon.discount_value) / 100
-            else:
-                self.discount_amount += self.coupon.discount_value
+        promotion = self.promotion
+        if promotion and promotion.is_active and promotion.applies_today():
+            discount += self._discount_for(promotion)
 
-        self.total_amount = max(self.subtotal - self.discount_amount, Decimal("0"))
+        if self.coupon and self.coupon.is_valid():
+            discount += self._discount_for(self.coupon)
+
+        # A discount can never exceed the bill. Without the clamp the stored
+        # discount_amount could be larger than subtotal while total_amount was
+        # floored at zero, so the two columns disagreed and revenue reports
+        # showed a negative effective sale.
+        self.discount_amount = min(discount, self.subtotal)
+        self.total_amount = self._money(self.subtotal - self.discount_amount)
 
         Order.objects.filter(pk=self.pk).update(
             subtotal=self.subtotal,
             discount_amount=self.discount_amount,
-            total_amount=self.total_amount
+            total_amount=self.total_amount,
         )
 
 
@@ -86,7 +108,12 @@ class OrderItem(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
 
     def save(self, *args, **kwargs):
-        self.unit_price = self.product.price
+        # Capture the price only when the line is first created. Re-reading
+        # product.price on every save silently re-priced historical lines
+        # whenever the menu changed -- and every KDS status update calls
+        # save(), so a paid order could change value after the fact.
+        if self._state.adding and not self.unit_price:
+            self.unit_price = self.product.price
         self.subtotal = self.unit_price * self.quantity
         super().save(*args, **kwargs)
 
@@ -114,23 +141,32 @@ class POSSession(models.Model):
     def __str__(self):
         return f"Session — {self.cashier.full_name} ({self.status}) {self.opened_at.strftime('%d %b %Y %H:%M')}"
 
+    @property
+    def orders_in_session(self):
+        """Completed orders belonging to this session.
+
+        Orders carry a `pos_session` FK, so match on it directly. The previous
+        implementation matched on (cashier, created_at >= opened_at) with no
+        upper bound, which attributed every later order by that cashier to this
+        session -- so reopening a session, or closing an old one after a newer
+        one had taken orders, double-counted the same revenue.
+        """
+        return self.orders.filter(status=Order.Status.COMPLETED)
+
     def close_session(self):
         from django.utils import timezone
-        from django.db.models import Sum, Count
+        from django.db.models import Count, Sum
 
-        session_orders = Order.objects.filter(
-            cashier=self.cashier,
-            created_at__gte=self.opened_at,
-            status="completed"
-        )
+        if self.status == self.Status.CLOSED:
+            raise ValueError("Session is already closed")
 
-        result = session_orders.aggregate(
+        result = self.orders_in_session.aggregate(
             total_sales=Sum("total_amount"),
-            total_orders=Count("id")
+            total_orders=Count("id"),
         )
 
-        self.total_sales = result["total_sales"] or 0
+        self.total_sales = result["total_sales"] or Decimal("0")
         self.total_orders = result["total_orders"] or 0
         self.status = self.Status.CLOSED
         self.closed_at = timezone.now()
-        self.save()
+        self.save(update_fields=["total_sales", "total_orders", "status", "closed_at"])
